@@ -1,0 +1,8 @@
+{
+  "name": "学校キャンパス・スプラッシュ",
+  "description": "放課後の学校キャンパスを舞台に、3Dでインクを塗り合うオンラインナワバリバトルアクションゲーム",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
