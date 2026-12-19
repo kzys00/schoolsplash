@@ -302,6 +302,41 @@ export interface PlayerState {
   dodgeActiveTimer?: number;
   dodgeDirX?: number;
   dodgeDirZ?: number;
+  wallSubmerged?: boolean;
+  wallNormalX?: number;
+  wallNormalZ?: number;
+  wallObsId?: string;
+  wallFace?: WallFaceId;
+  submergedInOwnInk?: boolean;
+  submergeAnchorX?: number;
+  submergeAnchorY?: number;
+  submergeAnchorZ?: number;
+  submergeAnchorWallId?: string;
+  submergeAnchorWallFace?: WallFaceId;
+}
+
+export type WallFaceId = 'px' | 'nx' | 'pz' | 'nz';
+
+export interface WallFaceHit {
+  obstacle: ArenaObstacle;
+  face: WallFaceId;
+  normalX: number;
+  normalZ: number;
+  hitX: number;
+  hitY: number;
+  hitZ: number;
+}
+
+export interface WallInkSplatEvent {
+  t: number;
+  obstacleId: string;
+  face: WallFaceId;
+  x: number;
+  y: number;
+  z: number;
+  radius: number;
+  team: TeamId;
+  inkStyle?: InkStyleId;
 }
 
 export interface InkProjectile {
@@ -471,11 +506,13 @@ export interface HudSnapshot {
   localSpecialWeapon: SpecialWeaponId;
   localGear: GearId;
   localSubmerging: boolean;
+  localWallSubmerged?: boolean;
   localOnOwnInk: boolean;
   localOnEnemyInk: boolean;
   localAlive: boolean;
   localRespawnTimer: number;
   localTeam: TeamId;
+  inkLossAlertSeq?: number;
   teamPalette: TeamPalette;
   localSplats: number;
   localPaintedCells: number;
@@ -530,6 +567,9 @@ export interface ReplayPlayerFrame {
   alive: boolean;
   specialActive: boolean;
   dashArmorActive?: boolean;
+  wallSubmerged?: boolean;
+  wallNormalX?: number;
+  wallNormalZ?: number;
 }
 
 export interface ReplayFrame {
@@ -610,6 +650,7 @@ export interface ReplayData {
   initialUpperCells: Uint8Array;
   frames: ReplayFrame[];
   splats: ReplaySplatEvent[];
+  wallSplats?: WallInkSplatEvent[];
   shots: ReplayShotEvent[];
   bombs: ReplayBombEvent[];
   bursts: ReplayBurstEvent[];

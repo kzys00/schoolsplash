@@ -19,6 +19,8 @@ import type {
   StageSpec,
   TeamId,
   TeamPalette,
+  WallFaceId,
+  WallInkSplatEvent,
 } from './types';
 
 function clamp(v: number, min: number, max: number): number {
@@ -46,6 +48,7 @@ export class ReplayRecorder {
 
   private frames: ReplayFrame[] = [];
   private splats: ReplaySplatEvent[] = [];
+  private wallSplats: WallInkSplatEvent[] = [];
   private shots: ReplayShotEvent[] = [];
   private bombs: ReplayBombEvent[] = [];
   private bursts: ReplayBurstEvent[] = [];
@@ -75,6 +78,7 @@ export class ReplayRecorder {
     };
     this.frames = [];
     this.splats = [];
+    this.wallSplats = [];
     this.shots = [];
     this.bombs = [];
     this.bursts = [];
@@ -120,6 +124,9 @@ export class ReplayRecorder {
         alive: p.alive,
         specialActive: p.specialActiveTimer > 0,
         dashArmorActive: p.specialActiveTimer > 0 && p.activeSpecialKind === 'dash_armor',
+        wallSubmerged: p.wallSubmerged,
+        wallNormalX: p.wallNormalX,
+        wallNormalZ: p.wallNormalZ,
       });
     }
     this.frames.push({
@@ -142,6 +149,21 @@ export class ReplayRecorder {
   ): void {
     if (!this.active) return;
     this.splats.push({ t, x, y, z, radius, team, inkStyle });
+  }
+
+  recordWallSplat(
+    t: number,
+    obstacleId: string,
+    face: WallFaceId,
+    x: number,
+    y: number,
+    z: number,
+    radius: number,
+    team: TeamId,
+    inkStyle?: InkStyleId,
+  ): void {
+    if (!this.active) return;
+    this.wallSplats.push({ t, obstacleId, face, x, y, z, radius, team, inkStyle });
   }
 
   recordShot(
@@ -228,6 +250,7 @@ export class ReplayRecorder {
       initialUpperCells: meta.initialUpperCells,
       frames: this.frames,
       splats: this.splats,
+      wallSplats: this.wallSplats,
       shots: this.shots,
       bombs: this.bombs,
       bursts: this.bursts,
@@ -310,6 +333,9 @@ export function sampleReplayFrameAt(
       alive: bp.alive,
       specialActive: alpha < 0.5 ? ap.specialActive : bp.specialActive,
       dashArmorActive: alpha < 0.5 ? ap.dashArmorActive : bp.dashArmorActive,
+      wallSubmerged: alpha < 0.5 ? ap.wallSubmerged : bp.wallSubmerged,
+      wallNormalX: alpha < 0.5 ? ap.wallNormalX : bp.wallNormalX,
+      wallNormalZ: alpha < 0.5 ? ap.wallNormalZ : bp.wallNormalZ,
     };
   });
 

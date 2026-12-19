@@ -1145,6 +1145,9 @@ export interface CharacterAnimParams {
   vz: number;
   grounded: boolean;
   submerging: boolean;
+  wallSubmerged?: boolean;
+  wallNormalX?: number;
+  wallNormalZ?: number;
   onOwnInk: boolean;
   shooting: boolean;
   hitFlash: boolean;
@@ -2389,9 +2392,19 @@ export function createCharacterRig(
     shadowDisc,
     nameSprite,
     updateAnimation(dt: number, nowSec: number, params: CharacterAnimParams) {
-      const submergedVisible = params.submerging && params.onOwnInk && params.grounded;
+      const submergedVisible =
+        Boolean(params.wallSubmerged) ||
+        (params.submerging && params.onOwnInk && params.grounded);
       humanoidGroup.visible = !submergedVisible;
       squidGroup.visible = submergedVisible;
+
+      if (params.wallSubmerged) {
+        squidGroup.position.set(0, 0.58, -0.18);
+        squidGroup.rotation.set(Math.PI / 2, 0, 0);
+      } else {
+        squidGroup.position.set(0, 0, 0);
+        squidGroup.rotation.set(0, 0, 0);
+      }
 
       // Dash Ink Armor 3D energy aura
       armorGroup.visible = Boolean(params.dashArmorActive) && !submergedVisible;

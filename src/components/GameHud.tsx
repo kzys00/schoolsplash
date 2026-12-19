@@ -615,10 +615,24 @@ export function GameHud({
         </div>
       )}
 
+      {/* Wall Submerge Badge */}
+      {hud.localAlive && hud.localWallSubmerged && (
+        <div
+          data-testid="wall-submerge-badge"
+          className="fixed left-1/2 bottom-28 -translate-x-1/2 rounded-xl border-3 border-[#102033] bg-[#102033] px-3.5 py-1 text-xs font-black text-white shadow-[0_3px_0_#000]"
+        >
+          壁インク潜伏中 · そのまま登れる！
+        </div>
+      )}
+
       {/* Respawn Banner */}
       {!hud.localAlive && (
         <div className="fixed left-1/2 top-1/3 -translate-x-1/2 rounded-2xl border-4 border-[#102033] bg-[#102033] px-6 py-3 text-center shadow-[0_6px_0_#000]">
-          <div className="text-lg font-black text-white">やられた！リスポーン中...</div>
+          <div className="text-lg font-black text-white">
+            {(hud.inkLossAlertSeq ?? 0) > 0
+              ? '潜伏中のインク消失で撃破！'
+              : 'やられた！リスポーン中...'}
+          </div>
           <div className="text-2xl font-black text-[#ffb703] tabular-nums">
             {hud.localRespawnTimer.toFixed(1)}s
           </div>

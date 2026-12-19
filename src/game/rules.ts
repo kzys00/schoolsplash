@@ -37,6 +37,8 @@ import type {
   TeamId,
   TeamPalette,
   TurfStats,
+  WallFaceHit,
+  WallFaceId,
   WeaponId,
 } from './types';
 
@@ -1040,6 +1042,407 @@ export class TurfGrid {
   }
 }
 
+export const WALL_CLIMB_SPEED = 7.4;
+
+export interface WallFaceDimensions {
+  width: number;
+  height: number;
+  baseY: number;
+  topY: number;
+  centerX: number;
+  centerY: number;
+  centerZ: number;
+  normalX: number;
+  normalZ: number;
+  tangentX: number;
+  tangentZ: number;
+  rotationY: number;
+}
+
+export function isObstacleWallPaintable(obs: ArenaObstacle): boolean {
+  if (obs.kind === 'jump_pad' || obs.kind === 'net') return false;
+  const baseY = obs.baseY ?? 0;
+  return obs.height - baseY >= 0.85 && obs.width >= 0.3 && obs.depth >= 0.3;
+}
+
+export function makeWallFaceKey(obstacleId: string, face: WallFaceId): string {
+  return `${obstacleId}:${face}`;
+}
+
+export function getWallFaceDimensions(
+  obs: ArenaObstacle,
+  face: WallFaceId,
+): WallFaceDimensions {
+  const baseY = obs.baseY ?? 0;
+  const topY = obs.height;
+  const height = Math.max(0.1, topY - baseY);
+  const centerY = baseY + height * 0.5;
+  const halfW = obs.width * 0.5;
+  const halfD = obs.depth * 0.5;
+
+  if (face === 'pz') {
+    return {
+      width: obs.width,
+      height,
+      baseY,
+      topY,
+      centerX: obs.x,
+      centerY,
+      centerZ: obs.z + halfD,
+      normalX: 0,
+      normalZ: 1,
+      tangentX: 1,
+      tangentZ: 0,
+      rotationY: 0,
+    };
+  }
+  if (face === 'nz') {
+    return {
+      width: obs.width,
+      height,
+      baseY,
+      topY,
+      centerX: obs.x,
+      centerY,
+      centerZ: obs.z - halfD,
+      normalX: 0,
+      normalZ: -1,
+      tangentX: -1,
+      tangentZ: 0,
+      rotationY: Math.PI,
+    };
+  }
+  if (face === 'px') {
+    return {
+      width: obs.depth,
+      height,
+      baseY,
+      topY,
+      centerX: obs.x + halfW,
+      centerY,
+      centerZ: obs.z,
+      normalX: 1,
+      normalZ: 0,
+      tangentX: 0,
+      tangentZ: -1,
+      rotationY: Math.PI / 2,
+    };
+  }
+  return {
+    width: obs.depth,
+    height,
+    baseY,
+    topY,
+    centerX: obs.x - halfW,
+    centerY,
+    centerZ: obs.z,
+    normalX: -1,
+    normalZ: 0,
+    tangentX: 0,
+    tangentZ: 1,
+    rotationY: -Math.PI / 2,
+  };
+}
+
+export function worldPointToWallUV(
+  obs: ArenaObstacle,
+  face: WallFaceId,
+  worldX: number,
+  worldY: number,
+  worldZ: number,
+): { u: number; v: number; dims: WallFaceDimensions } {
+  const dims = getWallFaceDimensions(obs, face);
+  const dx = worldX - dims.centerX;
+  const dz = worldZ - dims.centerZ;
+  const localU = dx * dims.tangentX + dz * dims.tangentZ;
+  const u = (localU + dims.width * 0.5) / dims.width;
+  const v = (worldY - dims.baseY) / dims.height;
+  return { u, v, dims };
+}
+
+export function detectProjectileWallFace(
+  x: number,
+  y: number,
+  z: number,
+  prevX: number,
+  prevY: number,
+  prevZ: number,
+  obs: ArenaObstacle,
+): WallFaceHit | null {
+  if (!isObstacleWallPaintable(obs)) return null;
+  const baseY = obs.baseY ?? 0;
+  // Came down from directly above onto top surface -> not a side wall hit
+  if (prevY > obs.height + 0.04 && y <= obs.height + 0.04) {
+    return null;
+  }
+  if (y < baseY - 0.1 || y > obs.height + 0.15) return null;
+
+  const halfW = obs.width * 0.5;
+  const halfD = obs.depth * 0.5;
+  const minX = obs.x - halfW;
+  const maxX = obs.x + halfW;
+  const minZ = obs.z - halfD;
+  const maxZ = obs.z + halfD;
+
+  // Prefer the face crossed between previous and current position
+  let face: WallFaceId | null = null;
+  if (prevX >= maxX && x < maxX) face = 'px';
+  else if (prevX <= minX && x > minX) face = 'nx';
+  else if (prevZ >= maxZ && z < maxZ) face = 'pz';
+  else if (prevZ <= minZ && z > minZ) face = 'nz';
+
+  if (!face) {
+    const distPx = Math.abs(x - maxX);
+    const distNx = Math.abs(x - minX);
+    const distPz = Math.abs(z - maxZ);
+    const distNz = Math.abs(z - minZ);
+    const minDist = Math.min(distPx, distNx, distPz, distNz);
+    if (minDist === distPx) face = 'px';
+    else if (minDist === distNx) face = 'nx';
+    else if (minDist === distPz) face = 'pz';
+    else face = 'nz';
+  }
+
+  const dims = getWallFaceDimensions(obs, face);
+  const clampedX = Math.max(minX, Math.min(maxX, x));
+  const clampedZ = Math.max(minZ, Math.min(maxZ, z));
+  const clampedY = Math.max(baseY, Math.min(obs.height, y));
+  return {
+    obstacle: obs,
+    face,
+    normalX: dims.normalX,
+    normalZ: dims.normalZ,
+    hitX: face === 'px' ? maxX : face === 'nx' ? minX : clampedX,
+    hitY: clampedY,
+    hitZ: face === 'pz' ? maxZ : face === 'nz' ? minZ : clampedZ,
+  };
+}
+
+export function findTouchedPaintableWalls(
+  x: number,
+  y: number,
+  z: number,
+  radius: number,
+  stage: StageSpec,
+  reachMargin = 0.28,
+): WallFaceHit[] {
+  const hits: WallFaceHit[] = [];
+  const maxGap = radius + reachMargin;
+
+  for (const obs of stage.obstacles) {
+    if (!isObstacleWallPaintable(obs)) continue;
+    const baseY = obs.baseY ?? 0;
+    if (y + 1.15 < baseY || y > obs.height + 0.08) continue;
+
+    const halfW = obs.width * 0.5;
+    const halfD = obs.depth * 0.5;
+    const minX = obs.x - halfW;
+    const maxX = obs.x + halfW;
+    const minZ = obs.z - halfD;
+    const maxZ = obs.z + halfD;
+
+    const withinX = x >= minX - 0.15 && x <= maxX + 0.15;
+    const withinZ = z >= minZ - 0.15 && z <= maxZ + 0.15;
+
+    if (withinZ) {
+      if (x >= maxX - 0.1 && x <= maxX + maxGap) {
+        hits.push({
+          obstacle: obs,
+          face: 'px',
+          normalX: 1,
+          normalZ: 0,
+          hitX: maxX,
+          hitY: Math.max(baseY, Math.min(obs.height, y + 0.5)),
+          hitZ: Math.max(minZ, Math.min(maxZ, z)),
+        });
+      } else if (x <= minX + 0.1 && x >= minX - maxGap) {
+        hits.push({
+          obstacle: obs,
+          face: 'nx',
+          normalX: -1,
+          normalZ: 0,
+          hitX: minX,
+          hitY: Math.max(baseY, Math.min(obs.height, y + 0.5)),
+          hitZ: Math.max(minZ, Math.min(maxZ, z)),
+        });
+      }
+    }
+    if (withinX) {
+      if (z >= maxZ - 0.1 && z <= maxZ + maxGap) {
+        hits.push({
+          obstacle: obs,
+          face: 'pz',
+          normalX: 0,
+          normalZ: 1,
+          hitX: Math.max(minX, Math.min(maxX, x)),
+          hitY: Math.max(baseY, Math.min(obs.height, y + 0.5)),
+          hitZ: maxZ,
+        });
+      } else if (z <= minZ + 0.1 && z >= minZ - maxGap) {
+        hits.push({
+          obstacle: obs,
+          face: 'nz',
+          normalX: 0,
+          normalZ: -1,
+          hitX: Math.max(minX, Math.min(maxX, x)),
+          hitY: Math.max(baseY, Math.min(obs.height, y + 0.5)),
+          hitZ: minZ,
+        });
+      }
+    }
+  }
+  return hits;
+}
+
+interface WallFaceGridEntry {
+  obs: ArenaObstacle;
+  face: WallFaceId;
+  dims: WallFaceDimensions;
+  cols: number;
+  rows: number;
+  cells: Uint8Array;
+}
+
+export class WallInkStore {
+  private obstaclesById = new Map<string, ArenaObstacle>();
+  private faces = new Map<string, WallFaceGridEntry>();
+
+  configureForStage(stage: StageSpec): void {
+    this.obstaclesById.clear();
+    this.faces.clear();
+    for (const obs of stage.obstacles) {
+      if (isObstacleWallPaintable(obs)) {
+        this.obstaclesById.set(obs.id, obs);
+      }
+    }
+  }
+
+  clear(): void {
+    this.faces.clear();
+  }
+
+  getObstacle(obstacleId: string): ArenaObstacle | undefined {
+    return this.obstaclesById.get(obstacleId);
+  }
+
+  private getOrCreateEntry(obs: ArenaObstacle, face: WallFaceId): WallFaceGridEntry {
+    const key = makeWallFaceKey(obs.id, face);
+    const existing = this.faces.get(key);
+    if (existing) return existing;
+
+    const dims = getWallFaceDimensions(obs, face);
+    const cols = Math.max(4, Math.min(48, Math.ceil(dims.width / 0.36)));
+    const rows = Math.max(4, Math.min(32, Math.ceil(dims.height / 0.36)));
+    const entry: WallFaceGridEntry = {
+      obs,
+      face,
+      dims,
+      cols,
+      rows,
+      cells: new Uint8Array(cols * rows),
+    };
+    this.faces.set(key, entry);
+    return entry;
+  }
+
+  paintCircle(
+    obs: ArenaObstacle,
+    face: WallFaceId,
+    worldX: number,
+    worldY: number,
+    worldZ: number,
+    radius: number,
+    team: TeamId,
+  ): number {
+    if (!isObstacleWallPaintable(obs)) return 0;
+    const entry = this.getOrCreateEntry(obs, face);
+    const { u, v, dims } = worldPointToWallUV(obs, face, worldX, worldY, worldZ);
+    const cu = u * dims.width;
+    const cv = v * dims.height;
+    const val = team === 'orange' ? 1 : 2;
+    const rSq = radius * radius;
+    const cellW = dims.width / entry.cols;
+    const cellH = dims.height / entry.rows;
+
+    const minC = Math.max(0, Math.floor((cu - radius) / cellW));
+    const maxC = Math.min(entry.cols - 1, Math.floor((cu + radius) / cellW));
+    const minR = Math.max(0, Math.floor((cv - radius) / cellH));
+    const maxR = Math.min(entry.rows - 1, Math.floor((cv + radius) / cellH));
+    let newlyPainted = 0;
+
+    for (let r = minR; r <= maxR; r++) {
+      const yPos = (r + 0.5) * cellH;
+      const dv = yPos - cv;
+      for (let c = minC; c <= maxC; c++) {
+        const xPos = (c + 0.5) * cellW;
+        const du = xPos - cu;
+        if (du * du + dv * dv <= rSq) {
+          const idx = r * entry.cols + c;
+          if (entry.cells[idx] !== val) {
+            entry.cells[idx] = val;
+            newlyPainted++;
+          }
+        }
+      }
+    }
+    return newlyPainted;
+  }
+
+  paintCircleById(
+    obstacleId: string,
+    face: WallFaceId,
+    worldX: number,
+    worldY: number,
+    worldZ: number,
+    radius: number,
+    team: TeamId,
+  ): number {
+    const obs = this.obstaclesById.get(obstacleId);
+    if (!obs) return 0;
+    return this.paintCircle(obs, face, worldX, worldY, worldZ, radius, team);
+  }
+
+  getTeamAt(
+    obs: ArenaObstacle,
+    face: WallFaceId,
+    worldX: number,
+    worldY: number,
+    worldZ: number,
+  ): TeamId | null {
+    const entry = this.faces.get(makeWallFaceKey(obs.id, face));
+    if (!entry) return null;
+    return this.sampleEntry(entry, worldX, worldY, worldZ);
+  }
+
+  getTeamAtKey(
+    obstacleId: string,
+    face: WallFaceId,
+    worldX: number,
+    worldY: number,
+    worldZ: number,
+  ): TeamId | null {
+    const entry = this.faces.get(makeWallFaceKey(obstacleId, face));
+    if (!entry) return null;
+    return this.sampleEntry(entry, worldX, worldY, worldZ);
+  }
+
+  private sampleEntry(
+    entry: WallFaceGridEntry,
+    worldX: number,
+    worldY: number,
+    worldZ: number,
+  ): TeamId | null {
+    const { u, v } = worldPointToWallUV(entry.obs, entry.face, worldX, worldY, worldZ);
+    if (u < -0.04 || u > 1.04 || v < -0.06 || v > 1.06) return null;
+    const c = Math.max(0, Math.min(entry.cols - 1, Math.floor(u * entry.cols)));
+    const r = Math.max(0, Math.min(entry.rows - 1, Math.floor(v * entry.rows)));
+    const val = entry.cells[r * entry.cols + c];
+    if (val === 1) return 'orange';
+    if (val === 2) return 'cyan';
+    return null;
+  }
+}
+
 export function roundNetFloat(value: number): number {
   return Math.round(value * 100) / 100;
 }
@@ -1301,13 +1704,30 @@ export interface MovementInput {
   jumpJustPressed?: boolean;
 }
 
+export interface StepPlayerOptions {
+  wallInk?: WallInkStore;
+  allowSubmergeLossDeath?: boolean;
+  getFloorTeamAt?: (x: number, z: number, y: number) => TeamId | null;
+}
+
+export interface StepPlayerResult {
+  onOwnInk: boolean;
+  onEnemyInk: boolean;
+  diedFromInk: boolean;
+  diedFromSubmergeLoss?: boolean;
+  jumped: boolean;
+  jumpPadTriggered: boolean;
+  wallSubmerged: boolean;
+}
+
 export function stepPlayerState(
   player: PlayerState,
   input: MovementInput,
   floorTeam: TeamId | null,
   dt: number,
   stage: StageSpec,
-): { onOwnInk: boolean; onEnemyInk: boolean; diedFromInk: boolean; jumped: boolean; jumpPadTriggered: boolean } {
+  options?: StepPlayerOptions,
+): StepPlayerResult {
   if (!player.alive) {
     player.respawnTimer = Math.max(0, player.respawnTimer - dt);
     if (player.respawnTimer <= 0) {
@@ -1327,10 +1747,24 @@ export function stepPlayerState(
       player.alive = true;
       player.invulnTimer = 1.6;
       player.submerging = false;
+      player.wallSubmerged = false;
+      player.wallObsId = undefined;
+      player.wallFace = undefined;
+      player.submergedInOwnInk = false;
+      player.submergeAnchorWallId = undefined;
+      player.submergeAnchorWallFace = undefined;
       player.weaponActionCooldown = 0;
       player.dodgeActiveTimer = 0;
     }
-    return { onOwnInk: false, onEnemyInk: false, diedFromInk: false, jumped: false, jumpPadTriggered: false };
+    return {
+      onOwnInk: false,
+      onEnemyInk: false,
+      diedFromInk: false,
+      diedFromSubmergeLoss: false,
+      jumped: false,
+      jumpPadTriggered: false,
+      wallSubmerged: false,
+    };
   }
 
   player.invulnTimer = Math.max(0, player.invulnTimer - dt);
@@ -1349,10 +1783,146 @@ export function stepPlayerState(
     }
   }
 
+  const len = Math.hypot(input.moveX, input.moveZ);
+  const dirX = len > 1e-4 ? input.moveX / Math.max(1, len) : 0;
+  const dirZ = len > 1e-4 ? input.moveZ / Math.max(1, len) : 0;
+
+  const wallInk = options?.wallInk;
+  const allowSubmergeLossDeath = options?.allowSubmergeLossDeath ?? true;
+  const prevSubmergedInOwnInk = Boolean(player.submergedInOwnInk);
+  const prevWallSubmerged = Boolean(player.wallSubmerged);
+  const prevWallObsId = player.submergeAnchorWallId ?? player.wallObsId;
+  const prevWallFace = player.submergeAnchorWallFace ?? player.wallFace;
+  const prevAnchorX = player.submergeAnchorX ?? player.x;
+  const prevAnchorY = player.submergeAnchorY ?? player.y;
+  const prevAnchorZ = player.submergeAnchorZ ?? player.z;
+
   const onOwnInk = floorTeam === player.team;
   const onEnemyInk = floorTeam !== null && floorTeam !== player.team;
-  const canSubmerge = input.submergeHeld && !input.shootHeld;
+
+  // Check if player is walking into a paintable wall with their own ink
+  let activeWallHit: WallFaceHit | null = null;
+  let pushingOwnWall = false;
+  let prevAnchorWallLost = false;
+
+  if (wallInk) {
+    if (prevSubmergedInOwnInk && prevWallSubmerged && prevWallObsId && prevWallFace) {
+      const anchorTeam = wallInk.getTeamAtKey(
+        prevWallObsId,
+        prevWallFace,
+        prevAnchorX,
+        prevAnchorY + 0.52,
+        prevAnchorZ,
+      );
+      if (anchorTeam !== player.team) {
+        prevAnchorWallLost = true;
+      }
+    }
+
+    if (!input.shootHeld) {
+      const touchedWalls = findTouchedPaintableWalls(
+        player.x,
+        player.y,
+        player.z,
+        PLAYER_RADIUS,
+        stage,
+        prevWallSubmerged ? 0.42 : 0.28,
+      );
+      let bestScore = -Infinity;
+      for (const hit of touchedWalls) {
+        const pushDot = -(dirX * hit.normalX + dirZ * hit.normalZ);
+        const wantsWall =
+          pushDot > 0.3 ||
+          (prevWallSubmerged &&
+            hit.obstacle.id === prevWallObsId &&
+            hit.face === prevWallFace &&
+            (input.submergeHeld || pushDot > -0.15));
+        if (!wantsWall) continue;
+
+        const wallTeamMid = wallInk.getTeamAt(
+          hit.obstacle,
+          hit.face,
+          player.x,
+          player.y + 0.52,
+          player.z,
+        );
+        const wallTeamLow =
+          wallTeamMid === null && player.y < 0.35
+            ? wallInk.getTeamAt(hit.obstacle, hit.face, player.x, player.y + 0.22, player.z)
+            : null;
+        const wallTeam = wallTeamMid ?? wallTeamLow;
+        if (wallTeam === player.team) {
+          const score = pushDot + (hit.obstacle.id === prevWallObsId ? 0.25 : 0);
+          if (score > bestScore) {
+            bestScore = score;
+            activeWallHit = hit;
+            pushingOwnWall = true;
+          }
+        }
+      }
+    }
+  }
+
+  // Instant death if submerged in own ink and that spot loses own ink (enemy paint or cleared)
+  if (allowSubmergeLossDeath && prevSubmergedInOwnInk && !input.shootHeld) {
+    let lostSubmergedInk = false;
+    if (prevWallSubmerged) {
+      if (prevAnchorWallLost && !pushingOwnWall) {
+        lostSubmergedInk = true;
+      }
+    } else if (input.submergeHeld) {
+      const anchorFloorTeam = options?.getFloorTeamAt
+        ? options.getFloorTeamAt(prevAnchorX, prevAnchorZ, prevAnchorY)
+        : floorTeam;
+      if (!onOwnInk || (Math.hypot(player.x - prevAnchorX, player.z - prevAnchorZ) < 1.0 && anchorFloorTeam !== player.team)) {
+        lostSubmergedInk = true;
+      }
+    }
+
+    if (lostSubmergedInk) {
+      player.hp = 0;
+      player.alive = false;
+      player.respawnTimer = 2.6;
+      player.submerging = false;
+      player.wallSubmerged = false;
+      player.wallObsId = undefined;
+      player.wallFace = undefined;
+      player.submergedInOwnInk = false;
+      player.submergeAnchorWallId = undefined;
+      player.submergeAnchorWallFace = undefined;
+      player.shooting = false;
+      player.armorHp = 0;
+      player.specialActiveTimer = 0;
+      player.activeSpecialKind = undefined;
+      return {
+        onOwnInk,
+        onEnemyInk,
+        diedFromInk: true,
+        diedFromSubmergeLoss: true,
+        jumped: false,
+        jumpPadTriggered: false,
+        wallSubmerged: false,
+      };
+    }
+  }
+
+  const floorSubmerge = input.submergeHeld && !input.shootHeld;
+  const wallSubmerged = Boolean(activeWallHit && pushingOwnWall);
+  const canSubmerge = floorSubmerge || wallSubmerged;
   player.submerging = canSubmerge;
+  player.wallSubmerged = wallSubmerged;
+
+  if (wallSubmerged && activeWallHit) {
+    player.wallNormalX = activeWallHit.normalX;
+    player.wallNormalZ = activeWallHit.normalZ;
+    player.wallObsId = activeWallHit.obstacle.id;
+    player.wallFace = activeWallHit.face;
+  } else {
+    player.wallNormalX = undefined;
+    player.wallNormalZ = undefined;
+    player.wallObsId = undefined;
+    player.wallFace = undefined;
+  }
 
   const weaponSpec = getWeaponSpec(player.weapon);
   const gearSpec = player.gear ? getGearSpec(player.gear) : null;
@@ -1364,23 +1934,19 @@ export function stepPlayerState(
   const dashMult = isDashArmor ? (getSpecialSpec('dash_armor').speedMult ?? 1.42) : 1;
 
   let targetSpeed = BASE_RUN_SPEED * weaponSpec.moveSpeedMult * gearSpeedMult * dashMult;
-  if (canSubmerge && onOwnInk) {
+  if (canSubmerge && (onOwnInk || wallSubmerged)) {
     targetSpeed = SWIM_SPEED_OWN_INK * gearSpeedMult * (isDashArmor ? 1.15 : 1);
   } else if (onEnemyInk && !isDashArmor) {
     const enemySpeedMult = gearSpec?.enemyInkSpeedMult ?? ENEMY_INK_SPEED_MULT;
     targetSpeed = BASE_RUN_SPEED * enemySpeedMult * gearSpeedMult;
   }
 
-  const len = Math.hypot(input.moveX, input.moveZ);
-  const dirX = len > 1e-4 ? input.moveX / Math.max(1, len) : 0;
-  const dirZ = len > 1e-4 ? input.moveZ / Math.max(1, len) : 0;
-
   const damp = 1 - Math.exp(-15 * dt);
   player.vx += (dirX * targetSpeed - player.vx) * damp;
   player.vz += (dirZ * targetSpeed - player.vz) * damp;
 
   // Coyote time & Jump
-  if (player.grounded) {
+  if (player.grounded || wallSubmerged) {
     player.coyoteTimer = 0.12;
   } else {
     player.coyoteTimer = Math.max(0, player.coyoteTimer - dt);
@@ -1391,29 +1957,59 @@ export function stepPlayerState(
     player.vy = JUMP_VELOCITY * gearJumpMult;
     player.grounded = false;
     player.coyoteTimer = 0;
+    if (wallSubmerged && activeWallHit) {
+      player.vx += activeWallHit.normalX * 5.2;
+      player.vz += activeWallHit.normalZ * 5.2;
+      player.wallSubmerged = false;
+    }
     jumped = true;
   }
 
-  // Vertical integration & multi-floor platform grounding
-  player.vy -= PLAYER_GRAVITY * dt;
-  player.y += player.vy * dt;
+  // Vertical integration & wall climbing
+  let mantledTop = false;
+  if (wallSubmerged && activeWallHit && !jumped) {
+    const pushDot = -(dirX * activeWallHit.normalX + dirZ * activeWallHit.normalZ);
+    const climbDrive = pushDot > 0.25 ? 1 : 0.0;
+    player.vy = climbDrive > 0 ? WALL_CLIMB_SPEED * gearSpeedMult : 0;
+    player.y += player.vy * dt;
+    player.grounded = false;
 
-  const resolved = resolveObstacleCollision(
-    player.x + player.vx * dt,
-    player.y,
-    player.z + player.vz * dt,
-    PLAYER_RADIUS,
-    stage,
-  );
-  player.x = resolved.x;
-  player.z = resolved.z;
+    if (player.y >= activeWallHit.obstacle.height - 0.12) {
+      player.y = activeWallHit.obstacle.height + 0.05;
+      player.vy = 3.8;
+      const obs = activeWallHit.obstacle;
+      const nudge = Math.min(0.62, Math.max(0.25, (Math.abs(activeWallHit.normalX) > 0.5 ? obs.width : obs.depth) * 0.45));
+      player.x = Math.max(obs.x - obs.width * 0.48, Math.min(obs.x + obs.width * 0.48, player.x - activeWallHit.normalX * nudge));
+      player.z = Math.max(obs.z - obs.depth * 0.48, Math.min(obs.z + obs.depth * 0.48, player.z - activeWallHit.normalZ * nudge));
+      player.wallSubmerged = false;
+      player.submerging = floorSubmerge;
+      player.wallObsId = undefined;
+      player.wallFace = undefined;
+      mantledTop = true;
+    }
+  } else {
+    player.vy -= PLAYER_GRAVITY * dt;
+    player.y += player.vy * dt;
+  }
+
+  if (!mantledTop) {
+    const resolved = resolveObstacleCollision(
+      player.x + player.vx * dt,
+      player.y,
+      player.z + player.vz * dt,
+      PLAYER_RADIUS,
+      stage,
+    );
+    player.x = resolved.x;
+    player.z = resolved.z;
+  }
 
   const supportY = getSupportHeightAt(player.x, player.z, player.y, stage.obstacles);
   if (player.y <= supportY) {
     player.y = supportY;
     if (player.vy < 0) player.vy = 0;
     player.grounded = true;
-  } else {
+  } else if (!player.wallSubmerged) {
     player.grounded = false;
   }
 
@@ -1440,29 +2036,60 @@ export function stepPlayerState(
   }
 
   // Ink & HP recovery
-  if (canSubmerge && onOwnInk) {
+  if (canSubmerge && (onOwnInk || player.wallSubmerged)) {
     player.ink = Math.min(player.maxInk, player.ink + INK_REGEN_SWIM_OWN * gearRegenMult * dt);
     player.hp = Math.min(player.maxHp, player.hp + HP_REGEN_SWIM_OWN * dt);
   } else if (!input.shootHeld) {
     player.ink = Math.min(player.maxInk, player.ink + INK_REGEN_PASSIVE * gearRegenMult * dt);
   }
 
-  // Enemy ink hazard damage (on floor at 1F or 2F deck; Dash Ink Armor protects feet)
+  // Record current submerged-in-own-ink anchor for next tick's ink-loss death check
   const onWalkableSurface = Math.abs(player.y - supportY) <= 0.16;
+  const nowSubmergedInOwnInk =
+    Boolean(player.wallSubmerged && activeWallHit) ||
+    (floorSubmerge && onOwnInk && onWalkableSurface);
+  player.submergedInOwnInk = nowSubmergedInOwnInk;
+  if (nowSubmergedInOwnInk) {
+    player.submergeAnchorX = player.x;
+    player.submergeAnchorY = player.y;
+    player.submergeAnchorZ = player.z;
+    if (player.wallSubmerged && activeWallHit) {
+      player.submergeAnchorWallId = activeWallHit.obstacle.id;
+      player.submergeAnchorWallFace = activeWallHit.face;
+    } else {
+      player.submergeAnchorWallId = undefined;
+      player.submergeAnchorWallFace = undefined;
+    }
+  } else {
+    player.submergeAnchorWallId = undefined;
+    player.submergeAnchorWallFace = undefined;
+  }
+
+  // Enemy ink hazard damage (on floor at 1F or 2F deck; Dash Ink Armor protects feet)
   let diedFromInk = false;
-  if (onEnemyInk && onWalkableSurface && player.invulnTimer <= 0 && !isDashArmor) {
+  if (onEnemyInk && onWalkableSurface && !player.wallSubmerged && player.invulnTimer <= 0 && !isDashArmor) {
     const enemyDpsMult = gearSpec?.enemyInkDpsMult ?? 1;
     player.hp = Math.max(0, player.hp - ENEMY_INK_DPS * enemyDpsMult * dt);
     if (player.hp <= 0) {
       player.alive = false;
       player.respawnTimer = 2.6;
       player.submerging = false;
+      player.wallSubmerged = false;
+      player.submergedInOwnInk = false;
       player.shooting = false;
       diedFromInk = true;
     }
   }
 
-  return { onOwnInk, onEnemyInk, diedFromInk, jumped, jumpPadTriggered };
+  return {
+    onOwnInk,
+    onEnemyInk,
+    diedFromInk,
+    diedFromSubmergeLoss: false,
+    jumped,
+    jumpPadTriggered,
+    wallSubmerged: Boolean(player.wallSubmerged),
+  };
 }
 
 export function determineWinner(stats: TurfStats): TeamId | 'draw' {

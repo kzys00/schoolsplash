@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { ReplayRecorder } from './replay';
 import {
   AVATAR_EYEWEAR_OPTIONS,
   AVATAR_HAIR_OPTIONS,
@@ -13,6 +14,7 @@ import {
   KEY_PAINT_CONTROL_PRESET,
   MAX_ROOM_PLAYERS,
   TEAM_COLORS,
+  WallInkStore,
   TurfGrid,
   applyActiveTeamPalette,
   applyDamageMitigation,
@@ -42,7 +44,9 @@ import {
   getRankInfoForXp,
   getSpecialChargeMult,
   getSupportHeightAt,
+  detectProjectileWallFace,
   isControlActionHeld,
+  isObstacleWallPaintable,
   isPointBlockedByObstacle,
   matchesControlBinding,
   normalizeRoomCode,
@@ -918,6 +922,269 @@ test('Achievements unlock on battle/paint/splat milestones and player titles res
   const parsedEquipped = parseCareerStats(JSON.stringify(equipped));
   assert.equal(parsedEquipped.equippedTitleId, 'paint_500');
   assert.equal(formatPaintedAreaSqm(620), '155.0㎡');
+});
+
+test('WallInkStore paints, detects faces, and overwrites with enemy ink accurately', () => {
+  const stage = getStageSpec('chuo_courtyard');
+  const wall = stage.obstacles.find((o) => isObstacleWallPaintable(o) && o.height >= 2.2)!;
+  assert.ok(wall, 'Expected a tall paintable wall in chuo_courtyard');
+
+  const store = new WallInkStore();
+  store.configureForStage(stage);
+
+  const hitZ = wall.z + wall.depth * 0.5;
+  const hit = detectProjectileWallFace(
+    wall.x,
+    1.1,
+    hitZ - 0.1,
+    wall.x,
+    1.1,
+    hitZ + 0.5,
+    wall,
+  );
+  assert.ok(hit);
+  assert.equal(hit.face, 'pz');
+
+  // Top-down drop onto top of obstacle is not a side wall hit
+  const topHit = detectProjectileWallFace(
+    wall.x,
+    wall.height - 0.05,
+    wall.z,
+    wall.x,
+    wall.height + 0.6,
+    wall.z,
+    wall,
+  );
+  assert.equal(topHit, null);
+
+  assert.ok(store.paintCircle(wall, 'pz', wall.x, 1.1, hitZ, 1.2, 'orange') > 0);
+  assert.equal(store.getTeamAt(wall, 'pz', wall.x, 1.1, hitZ), 'orange');
+  assert.equal(store.getTeamAt(wall, 'nz', wall.x, 1.1, wall.z - wall.depth * 0.5), null);
+
+  // Enemy ink overwrites same spot
+  assert.ok(store.paintCircle(wall, 'pz', wall.x, 1.1, hitZ, 1.2, 'cyan') > 0);
+  assert.equal(store.getTeamAt(wall, 'pz', wall.x, 1.1, hitZ), 'cyan');
+});
+
+test('Walking into a wall painted with own ink auto-submerges and climbs upward', () => {
+  const testStage = {
+    ...getStageSpec('chuo_courtyard'),
+    obstacles: [
+      {
+        id: 'test-wall',
+        kind: 'wall' as const,
+        x: 0,
+        z: -5,
+        width: 4,
+        depth: 1,
+        height: 4,
+      },
+    ],
+  };
+  const wall = testStage.obstacles[0];
+  const wallInk = new WallInkStore();
+  wallInk.configureForStage(testStage);
+
+  const p = makePlayer({ team: 'orange', x: 0, y: 0, z: -3.9, grounded: true });
+  // Unpainted wall does not submerge
+  const dryRes = stepPlayerState(
+    p,
+    { moveX: 0, moveZ: -1, submergeHeld: false, shootHeld: false },
+    null,
+    0.05,
+    testStage,
+    { wallInk },
+  );
+  assert.equal(dryRes.wallSubmerged, false);
+  assert.equal(p.y, 0);
+
+  // Enemy-inked wall does not submerge
+  wallInk.paintCircle(wall, 'pz', 0, 1.2, -4.5, 2.0, 'cyan');
+  const enemyRes = stepPlayerState(
+    p,
+    { moveX: 0, moveZ: -1, submergeHeld: false, shootHeld: false },
+    null,
+    0.05,
+    testStage,
+    { wallInk },
+  );
+  assert.equal(enemyRes.wallSubmerged, false);
+
+  // Own-inked wall auto-submerges when walking toward it (no Shift needed) and climbs!
+  wallInk.paintCircle(wall, 'pz', 0, 1.2, -4.5, 2.2, 'orange');
+  const climbRes = stepPlayerState(
+    p,
+    { moveX: 0, moveZ: -1, submergeHeld: false, shootHeld: false },
+    null,
+    0.05,
+    testStage,
+    { wallInk },
+  );
+  assert.equal(climbRes.wallSubmerged, true);
+  assert.equal(p.wallSubmerged, true);
+  assert.equal(p.submerging, true);
+  assert.ok(p.y > 0.2, `Expected player to climb up painted wall, got y=${p.y}`);
+});
+
+test('Losing own ink while submerged kills player immediately on floor or wall', () => {
+  const stage = getStageSpec('chuo_courtyard');
+  const floorPlayer = makePlayer({ team: 'orange', x: -10, y: 0, z: 0, grounded: true });
+
+  // Submerge safely on own floor ink
+  const res1 = stepPlayerState(
+    floorPlayer,
+    { moveX: 0, moveZ: 0, submergeHeld: true, shootHeld: false },
+    'orange',
+    0.05,
+    stage,
+    { allowSubmergeLossDeath: true, getFloorTeamAt: () => 'orange' },
+  );
+  assert.equal(res1.diedFromInk, false);
+  assert.equal(floorPlayer.alive, true);
+  assert.equal(floorPlayer.submergedInOwnInk, true);
+
+  // Own ink disappears from that exact spot (enemy paint) -> instant death
+  const res2 = stepPlayerState(
+    floorPlayer,
+    { moveX: 0, moveZ: 0, submergeHeld: true, shootHeld: false },
+    'cyan',
+    0.016,
+    stage,
+    { allowSubmergeLossDeath: true, getFloorTeamAt: () => 'cyan' },
+  );
+  assert.equal(res2.diedFromInk, true);
+  assert.equal(res2.diedFromSubmergeLoss, true);
+  assert.equal(floorPlayer.alive, false);
+  assert.equal(floorPlayer.hp, 0);
+
+  // Also dies when ink disappears to neutral (null)
+  const neutralPlayer = makePlayer({ team: 'orange', x: -10, y: 0, z: 0, grounded: true });
+  stepPlayerState(
+    neutralPlayer,
+    { moveX: 0, moveZ: 0, submergeHeld: true, shootHeld: false },
+    'orange',
+    0.05,
+    stage,
+    { allowSubmergeLossDeath: true, getFloorTeamAt: () => 'orange' },
+  );
+  const resNeutral = stepPlayerState(
+    neutralPlayer,
+    { moveX: 0, moveZ: 0, submergeHeld: true, shootHeld: false },
+    null,
+    0.016,
+    stage,
+    { allowSubmergeLossDeath: true, getFloorTeamAt: () => null },
+  );
+  assert.equal(resNeutral.diedFromSubmergeLoss, true);
+  assert.equal(neutralPlayer.alive, false);
+
+  // Releasing submerge safely exits without dying even when ink changes
+  const safeExit = makePlayer({ team: 'orange', x: -10, y: 0, z: 0, grounded: true });
+  stepPlayerState(
+    safeExit,
+    { moveX: 0, moveZ: 0, submergeHeld: true, shootHeld: false },
+    'orange',
+    0.05,
+    stage,
+    { allowSubmergeLossDeath: true, getFloorTeamAt: () => 'orange' },
+  );
+  const exitRes = stepPlayerState(
+    safeExit,
+    { moveX: 0, moveZ: 0, submergeHeld: false, shootHeld: false },
+    null,
+    0.016,
+    stage,
+    { allowSubmergeLossDeath: true, getFloorTeamAt: () => null },
+  );
+  assert.equal(exitRes.diedFromInk, false);
+  assert.equal(safeExit.alive, true);
+
+  // Wall submerge ink-loss instant death
+  const testStage = {
+    ...stage,
+    obstacles: [{ id: 'w1', kind: 'wall' as const, x: 0, z: -5, width: 4, depth: 1, height: 4 }],
+  };
+  const wallInk = new WallInkStore();
+  wallInk.configureForStage(testStage);
+  wallInk.paintCircle(testStage.obstacles[0], 'pz', 0, 1.0, -4.5, 2.0, 'orange');
+  const wallPlayer = makePlayer({ team: 'orange', x: 0, y: 0.4, z: -3.9, grounded: false });
+  stepPlayerState(
+    wallPlayer,
+    { moveX: 0, moveZ: -1, submergeHeld: true, shootHeld: false },
+    null,
+    0.03,
+    testStage,
+    { wallInk, allowSubmergeLossDeath: true },
+  );
+  assert.equal(wallPlayer.wallSubmerged, true);
+  // Enemy paints over wall spot while player is submerged in wall
+  wallInk.paintCircle(testStage.obstacles[0], 'pz', 0, 1.0, -4.5, 2.5, 'cyan');
+  const wallLossRes = stepPlayerState(
+    wallPlayer,
+    { moveX: 0, moveZ: -1, submergeHeld: true, shootHeld: false },
+    null,
+    0.016,
+    testStage,
+    { wallInk, allowSubmergeLossDeath: true },
+  );
+  assert.equal(wallLossRes.diedFromSubmergeLoss, true);
+  assert.equal(wallPlayer.alive, false);
+
+  // Waiting room (allowSubmergeLossDeath: false) stays safe
+  const practice = makePlayer({ team: 'orange', x: 0, y: 0, z: 0, grounded: true });
+  stepPlayerState(
+    practice,
+    { moveX: 0, moveZ: 0, submergeHeld: true, shootHeld: false },
+    'orange',
+    0.05,
+    stage,
+    { allowSubmergeLossDeath: false, getFloorTeamAt: () => 'orange' },
+  );
+  const pracRes = stepPlayerState(
+    practice,
+    { moveX: 0, moveZ: 0, submergeHeld: true, shootHeld: false },
+    null,
+    0.016,
+    stage,
+    { allowSubmergeLossDeath: false, getFloorTeamAt: () => null },
+  );
+  assert.equal(pracRes.diedFromInk, false);
+  assert.equal(practice.alive, true);
+});
+
+test('ReplayRecorder preserves floor splats, wall splats, and wallSubmerged frames', () => {
+  const recorder = new ReplayRecorder();
+  const p = makePlayer({ wallSubmerged: true, wallNormalX: 0, wallNormalZ: 1 });
+  recorder.begin({
+    stageId: 'chuo_courtyard',
+    stageName: '中央コートヤード',
+    matchConfigDurationSec: 60,
+    localPlayerId: p.id,
+    teamPalette: DEFAULT_TEAM_PALETTE,
+    roster: [
+      {
+        id: p.id,
+        name: p.name,
+        team: p.team,
+        weapon: p.weapon,
+        isCpu: false,
+      },
+    ],
+    initialCells: new Uint8Array(10),
+    initialUpperCells: new Uint8Array(0),
+  });
+  recorder.recordSplat(0.4, 1, 0, 2, 1.5, 'orange', 'neon');
+  recorder.recordWallSplat(0.6, 'w1', 'pz', 0, 1.2, -4.5, 1.1, 'orange', 'glitter');
+  recorder.maybeRecordFrame(0.6, 59.4, 12, 8, [p], true);
+  const data = recorder.finalize(1.0, 'orange', 12, 8, [], [p]);
+  assert.ok(data);
+  assert.equal(data.splats.length, 1);
+  assert.equal(data.splats[0].inkStyle, 'neon');
+  assert.equal(data.wallSplats?.length, 1);
+  assert.equal(data.wallSplats?.[0].obstacleId, 'w1');
+  assert.equal(data.wallSplats?.[0].face, 'pz');
+  assert.equal(data.wallSplats?.[0].inkStyle, 'glitter');
+  assert.equal(data.frames[0].players[0].wallSubmerged, true);
 });
 
 

@@ -19,6 +19,7 @@ import {
   PLAYER_MAX_HP,
   TEAM_COLORS,
   TurfGrid,
+  WallInkStore,
   applyActiveTeamPalette,
   applyDamageMitigation,
   applyMouseLookDelta,
@@ -28,6 +29,7 @@ import {
   computeDamageDirectionAngle,
   decideCpuAction,
   decodeTurfRle,
+  detectProjectileWallFace,
   determineWinner,
   encodeTurfRle,
   getActiveTeamPalette,
@@ -38,10 +40,13 @@ import {
   getSpecialChargeMult,
   getSupportHeightAt,
   getTeamSpawnPoint,
+  getWallFaceDimensions,
   isControlActionHeld,
+  isObstacleWallPaintable,
   isPointBlockedByObstacle,
   loadAvatarCustomization,
   loadControlSettings,
+  makeWallFaceKey,
   matchesControlBinding,
   packPlayerTuple,
   roundNetFloat,
@@ -61,6 +66,7 @@ import {
   sampleReplayFrameAt,
 } from './replay';
 import type {
+  ArenaObstacle,
   AvatarCustomization,
   BgmTrackId,
   ControlSettings,
@@ -86,6 +92,7 @@ import type {
   StageSpec,
   TeamId,
   TeamPalette,
+  WallFaceId,
   WeaponId,
 } from './types';
 import { DEFAULT_GEAR_ID, DEFAULT_SPECIAL_WEAPON, getSpecialSpec, getWeaponSpec } from './weapons';
@@ -147,6 +154,22 @@ export class SceneController {
   private turfDirty = false;
   private upperTurfDirty = false;
   private lastTurfUploadMs = 0;
+  private wallInk = new WallInkStore();
+  private wallInkGroup: THREE.Group | null = null;
+  private wallInkSurfaces = new Map<
+    string,
+    {
+      canvas: HTMLCanvasElement;
+      ctx: CanvasRenderingContext2D;
+      texture: THREE.CanvasTexture;
+      mesh: THREE.Mesh;
+      material: THREE.Material;
+      dirty: boolean;
+      obs: ArenaObstacle;
+      face: WallFaceId;
+    }
+  >();
+  private wallInkDirty = false;
 
   private players = new Map<string, PlayerState>();
   private rigs = new Map<string, CharacterVisualRig>();
@@ -230,6 +253,7 @@ export class SceneController {
   private pendingPaintEvents: CompactPaintTuple[] = [];
   private lastLocalNetSignature = '';
   private prevSubmerging = false;
+  private inkLossAlertSeq = 0;
 
   private camPosCurrent = new THREE.Vector3(14, 11.2, 8);
   private camTargetCurrent = new THREE.Vector3(4, 2.2, 0);
@@ -249,6 +273,7 @@ export class SceneController {
   private replayTargetId = '';
   private replayBgmEnabled = true;
   private replaySplatCursor = 0;
+  private replayWallSplatCursor = 0;
   private replayShotCursor = 0;
   private replayBombCursor = 0;
   private replayBurstCursor = 0;
@@ -293,6 +318,7 @@ export class SceneController {
     this.initPools();
     this.bindEvents();
     this.turf.reset(this.currentStage);
+    this.wallInk.configureForStage(this.currentStage);
     this.redrawTurfCanvasFromGrid();
     this.ensureTitleShowcase();
     this.startLoop();
@@ -345,6 +371,7 @@ export class SceneController {
       simpleRendering,
     );
     this.redrawTurfCanvasFromGrid();
+    this.rebuildWallInkMaterials(simpleRendering);
 
     if (this.projInstanced) {
       (this.projInstanced.material as THREE.Material).dispose();
@@ -647,6 +674,7 @@ export class SceneController {
     if (this.isWaitingRoomMap === waitingRoomFlag && this.currentStage === nextStage) return;
 
     this.campus.dispose();
+    this.disposeWallInkMeshes();
     this.isWaitingRoomMap = waitingRoomFlag;
     this.currentStage = nextStage;
     const profile = getGraphicsProfile(this.controls, this.isSoftwareGl);
@@ -659,6 +687,7 @@ export class SceneController {
       profile.simpleRendering,
     );
     this.turf.configureForStage(this.currentStage);
+    this.wallInk.configureForStage(this.currentStage);
     this.redrawTurfCanvasFromGrid();
   }
 
@@ -1318,6 +1347,8 @@ export class SceneController {
     this.hitMarkerSeq = 0;
     this.hitMarkerKo = false;
     this.damageDirSeq = 0;
+    this.inkLossAlertSeq = 0;
+    this.clearWallInk();
     this.cpuFireCooldowns.clear();
     this.cpuDashTrailTimers.clear();
     this.pendingPaintEvents = [];
@@ -1935,8 +1966,8 @@ export class SceneController {
     this.updateCharacterRigs(dt, nowSec);
     this.updateVisualGuides(nowSec, nowMs);
 
-    // 5. Flush turf canvas updates (coalesced to reduce dynamic GPU texture upload stalls)
-    if (this.turfDirty || this.upperTurfDirty) {
+    // 5. Flush turf & wall-ink canvas updates (coalesced to reduce dynamic GPU texture upload stalls)
+    if (this.turfDirty || this.upperTurfDirty || this.wallInkDirty) {
       const profile = getGraphicsProfile(this.controls, this.isSoftwareGl);
       const minUploadIntervalMs = profile.simpleRendering ? 85 : 55;
       if (nowMs - this.lastTurfUploadMs >= minUploadIntervalMs) {
@@ -1948,6 +1979,9 @@ export class SceneController {
         if (this.upperTurfDirty && this.campus.upperTurfTexture) {
           this.campus.upperTurfTexture.needsUpdate = true;
           this.upperTurfDirty = false;
+        }
+        if (this.wallInkDirty) {
+          this.flushDirtyWallInkTextures();
         }
       }
     }
@@ -2091,13 +2125,23 @@ export class SceneController {
     local.pitch = this.cameraPitch;
 
     const floorTeam = this.turf.getCellTeamAt(local.x, local.z, local.y);
+    const wasAlive = local.alive;
     const res = stepPlayerState(
       local,
       { moveX: wishX, moveZ: wishZ, submergeHeld, shootHeld, jumpJustPressed: wantsJump },
       floorTeam,
       dt,
       this.currentStage,
+      {
+        wallInk: this.wallInk,
+        allowSubmergeLossDeath: this.phase === 'playing',
+        getFloorTeamAt: (x, z, y) => this.turf.getCellTeamAt(x, z, y),
+      },
     );
+
+    if (!wasAlive && local.alive) {
+      this.inkLossAlertSeq = 0;
+    }
 
     if ((local.dodgeActiveTimer ?? 0) > 0.85) {
       local.vx += (local.dodgeDirX ?? 0) * 18 * dt;
@@ -2129,6 +2173,19 @@ export class SceneController {
       soundEngine.playKo();
       this.cameraTrauma = Math.min(1, this.cameraTrauma + 0.55);
       this.spawnBurst(local.x, local.y + 0.8, local.z, local.team === 'orange' ? 'cyan' : 'orange', 18);
+      if (res.diedFromSubmergeLoss) {
+        this.inkLossAlertSeq++;
+        this.killFeed.push({
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          attackerName: 'インク消失',
+          attackerTeam: local.team === 'orange' ? 'cyan' : 'orange',
+          victimName: local.name,
+          victimTeam: local.team,
+          weaponName: '潜伏失敗',
+          createdAt: Date.now(),
+        });
+        if (this.killFeed.length > 4) this.killFeed.shift();
+      }
     }
 
     // Special Activation (R)
@@ -2349,7 +2406,7 @@ export class SceneController {
     cpu.pitch = decision.pitch;
 
     const floorTeam = this.turf.getCellTeamAt(cpu.x, cpu.z, cpu.y);
-    stepPlayerState(
+    const cpuRes = stepPlayerState(
       cpu,
       {
         moveX: decision.moveX,
@@ -2361,7 +2418,25 @@ export class SceneController {
       floorTeam,
       dt,
       this.currentStage,
+      {
+        wallInk: this.wallInk,
+        allowSubmergeLossDeath: this.phase === 'playing',
+        getFloorTeamAt: (x, z, y) => this.turf.getCellTeamAt(x, z, y),
+      },
     );
+    if (cpuRes.diedFromSubmergeLoss) {
+      this.spawnBurst(cpu.x, cpu.y + 0.8, cpu.z, cpu.team === 'orange' ? 'cyan' : 'orange', 14);
+      this.killFeed.push({
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        attackerName: 'インク消失',
+        attackerTeam: cpu.team === 'orange' ? 'cyan' : 'orange',
+        victimName: cpu.name,
+        victimTeam: cpu.team,
+        weaponName: '潜伏失敗',
+        createdAt: Date.now(),
+      });
+      if (this.killFeed.length > 4) this.killFeed.shift();
+    }
 
     // CPU triggers Special when charged
     if (cpu.alive && !cpu.submerging && cpu.specialCharge >= 100 && cpu.specialActiveTimer <= 0) {
@@ -2451,6 +2526,7 @@ export class SceneController {
 
       const ownerStyle = player.avatar?.inkStyle;
       let totalCells = this.applySplat(bx, bz, 7.5, player.team, by, ownerStyle);
+      this.paintNearbyWalls(bx, by + 1.0, bz, 7.5, player.team, ownerStyle);
       if (broadcastNet) this.queueNetworkPaint(bx, by, bz, 7.5, player.team);
 
       for (let k = 0; k < 4; k++) {
@@ -2458,6 +2534,7 @@ export class SceneController {
         const sx = THREE.MathUtils.clamp(bx + Math.cos(ang) * 4.8, -halfW + 0.4, halfW - 0.4);
         const sz = THREE.MathUtils.clamp(bz + Math.sin(ang) * 4.8, -halfD + 0.4, halfD - 0.4);
         totalCells += this.applySplat(sx, sz, 2.7, player.team, by, ownerStyle);
+        this.paintNearbyWalls(sx, by + 0.8, sz, 2.7, player.team, ownerStyle);
         if (broadcastNet) this.queueNetworkPaint(sx, by, sz, 2.7, player.team);
       }
       player.paintedCells += totalCells;
@@ -2920,6 +2997,9 @@ export class SceneController {
 
       p.life -= dt;
       p.vy -= p.gravity * dt;
+      const prevX = p.x;
+      const prevY = p.y;
+      const prevZ = p.z;
       const stepDx = p.vx * dt;
       const stepDz = p.vz * dt;
       p.x += stepDx;
@@ -3024,7 +3104,46 @@ export class SceneController {
           }
           const owner = this.players.get(p.ownerId);
           const ownerStyle = owner?.avatar?.inkStyle;
-          const cells = this.applySplat(clampedX, clampedZ, p.paintRadius, p.team, splatY, ownerStyle);
+          let cells = 0;
+          const wallHit =
+            blockCheck.hitObstacle && blockCheck.blocked
+              ? detectProjectileWallFace(p.x, p.y, p.z, prevX, prevY, prevZ, blockCheck.hitObstacle)
+              : null;
+          if (wallHit) {
+            cells += this.applyWallSplat(
+              wallHit.obstacle,
+              wallHit.face,
+              wallHit.hitX,
+              wallHit.hitY,
+              wallHit.hitZ,
+              Math.max(0.85, p.paintRadius * 0.92),
+              p.team,
+              ownerStyle,
+            );
+            // Also leave a subtle splash puddle near the base of the wall
+            if (wallHit.hitY <= 2.4) {
+              const dripX = THREE.MathUtils.clamp(
+                wallHit.hitX + wallHit.normalX * 0.35,
+                -halfW + 0.2,
+                halfW - 0.2,
+              );
+              const dripZ = THREE.MathUtils.clamp(
+                wallHit.hitZ + wallHit.normalZ * 0.35,
+                -halfD + 0.2,
+                halfD - 0.2,
+              );
+              cells += this.applySplat(
+                dripX,
+                dripZ,
+                p.paintRadius * 0.65,
+                p.team,
+                wallHit.obstacle.baseY ?? 0,
+                ownerStyle,
+              );
+            }
+          } else {
+            cells += this.applySplat(clampedX, clampedZ, p.paintRadius, p.team, splatY, ownerStyle);
+          }
           if (owner) {
             owner.paintedCells += cells;
             if (owner.specialActiveTimer <= 0) {
@@ -3102,6 +3221,7 @@ export class SceneController {
           const owner = this.players.get(b.ownerId);
           const ownerStyle = owner?.avatar?.inkStyle;
           const cells = this.applySplat(b.x, b.z, 3.9, b.team, b.y, ownerStyle);
+          this.paintNearbyWalls(b.x, b.y + 0.6, b.z, 3.9, b.team, ownerStyle);
           if (owner) {
             owner.paintedCells += cells;
             if (owner.specialActiveTimer <= 0) {
@@ -3193,6 +3313,8 @@ export class SceneController {
       target.alive = false;
       target.respawnTimer = 2.6;
       target.submerging = false;
+      target.wallSubmerged = false;
+      target.submergedInOwnInk = false;
       target.shooting = false;
       target.armorHp = 0;
       target.specialActiveTimer = 0;
@@ -3311,6 +3433,32 @@ export class SceneController {
     }
   }
 
+  private drawSplatOnTurfCanvas(
+    worldX: number,
+    worldZ: number,
+    radius: number,
+    team: TeamId,
+    useUpper: boolean,
+    inkStyle: InkStyleId = 'classic',
+  ): void {
+    const targetCanvas = useUpper ? this.campus.upperTurfCanvas! : this.campus.turfCanvas;
+    const ctx = targetCanvas.getContext('2d')!;
+    const cx = ((worldX + this.turf.halfW) / this.turf.width) * targetCanvas.width;
+    const cy = ((worldZ + this.turf.halfD) / this.turf.depth) * targetCanvas.height;
+    const pxRadius = (radius / this.turf.width) * targetCanvas.width;
+
+    drawStyledInkSplat(
+      ctx,
+      cx,
+      cy,
+      pxRadius,
+      TEAM_COLORS[team].hex,
+      inkStyle,
+      worldX,
+      worldZ,
+    );
+  }
+
   private applySplat(
     worldX: number,
     worldZ: number,
@@ -3328,22 +3476,7 @@ export class SceneController {
       Boolean(this.campus.upperTurfCanvas);
     const layer: 0 | 1 = useUpper ? 1 : 0;
     const claimed = this.turf.paintCircle(worldX, worldZ, radius, team, layer);
-    const targetCanvas = useUpper ? this.campus.upperTurfCanvas! : this.campus.turfCanvas;
-    const ctx = targetCanvas.getContext('2d')!;
-    const cx = ((worldX + this.turf.halfW) / this.turf.width) * targetCanvas.width;
-    const cy = ((worldZ + this.turf.halfD) / this.turf.depth) * targetCanvas.height;
-    const pxRadius = (radius / this.turf.width) * targetCanvas.width;
-
-    drawStyledInkSplat(
-      ctx,
-      cx,
-      cy,
-      pxRadius,
-      TEAM_COLORS[team].hex,
-      inkStyle,
-      worldX,
-      worldZ,
-    );
+    this.drawSplatOnTurfCanvas(worldX, worldZ, radius, team, useUpper, inkStyle);
 
     if (this.phase === 'playing' && this.replayRecorder.isRecording()) {
       this.replayRecorder.recordSplat(this.matchElapsed, worldX, worldY, worldZ, radius, team, inkStyle);
@@ -3358,6 +3491,218 @@ export class SceneController {
       this.turfDirty = true;
     }
     return claimed;
+  }
+
+  private ensureWallInkGroup(): THREE.Group {
+    if (!this.wallInkGroup) {
+      this.wallInkGroup = new THREE.Group();
+      this.scene.add(this.wallInkGroup);
+    }
+    return this.wallInkGroup;
+  }
+
+  private getOrCreateWallSurface(obs: ArenaObstacle, face: WallFaceId) {
+    const key = makeWallFaceKey(obs.id, face);
+    const existing = this.wallInkSurfaces.get(key);
+    if (existing) return existing;
+
+    const dims = getWallFaceDimensions(obs, face);
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(64, Math.min(256, Math.round(dims.width * 32)));
+    canvas.height = Math.max(64, Math.min(192, Math.round(dims.height * 32)));
+    const ctx = canvas.getContext('2d')!;
+    const texture = new THREE.CanvasTexture(canvas);
+    texture.colorSpace = THREE.SRGBColorSpace;
+    texture.generateMipmaps = false;
+    texture.minFilter = THREE.LinearFilter;
+
+    const profile = getGraphicsProfile(this.controls, this.isSoftwareGl);
+    const material: THREE.Material = profile.simpleRendering
+      ? new THREE.MeshBasicMaterial({
+          map: texture,
+          transparent: true,
+          depthWrite: false,
+          polygonOffset: true,
+          polygonOffsetFactor: -2,
+          polygonOffsetUnits: -2,
+        })
+      : new THREE.MeshStandardMaterial({
+          map: texture,
+          transparent: true,
+          roughness: 0.28,
+          metalness: 0.02,
+          envMapIntensity: 0.35,
+          depthWrite: false,
+          polygonOffset: true,
+          polygonOffsetFactor: -2,
+          polygonOffsetUnits: -2,
+        });
+
+    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(dims.width, dims.height), material);
+    mesh.position.set(
+      dims.centerX + dims.normalX * 0.045,
+      dims.centerY,
+      dims.centerZ + dims.normalZ * 0.045,
+    );
+    mesh.rotation.y = dims.rotationY;
+    mesh.renderOrder = 2;
+    this.ensureWallInkGroup().add(mesh);
+
+    const entry = { canvas, ctx, texture, mesh, material, dirty: false, obs, face };
+    this.wallInkSurfaces.set(key, entry);
+    return entry;
+  }
+
+  private applyWallSplat(
+    obs: ArenaObstacle,
+    face: WallFaceId,
+    worldX: number,
+    worldY: number,
+    worldZ: number,
+    radius: number,
+    team: TeamId,
+    inkStyle: InkStyleId = 'classic',
+    record = true,
+  ): number {
+    if (!isObstacleWallPaintable(obs)) return 0;
+    if (this.phase === 'waiting_room' && worldX < WAITING_CLASSROOM_PRACTICE_X) {
+      return 0;
+    }
+    const claimed = this.wallInk.paintCircle(obs, face, worldX, worldY, worldZ, radius, team);
+    const surf = this.getOrCreateWallSurface(obs, face);
+    const dims = getWallFaceDimensions(obs, face);
+    const localU =
+      (worldX - dims.centerX) * dims.tangentX + (worldZ - dims.centerZ) * dims.tangentZ;
+    const uNorm = (localU + dims.width * 0.5) / dims.width;
+    const vNorm = (worldY - dims.baseY) / dims.height;
+    const cx = uNorm * surf.canvas.width;
+    const cy = (1 - vNorm) * surf.canvas.height;
+    const pxRadius = (radius / Math.max(0.1, dims.width)) * surf.canvas.width;
+
+    drawStyledInkSplat(
+      surf.ctx,
+      cx,
+      cy,
+      Math.max(4, pxRadius),
+      TEAM_COLORS[team].hex,
+      inkStyle,
+      worldX + worldY,
+      worldZ,
+    );
+    surf.dirty = true;
+    this.wallInkDirty = true;
+
+    if (record && this.phase === 'playing' && this.replayRecorder.isRecording()) {
+      this.replayRecorder.recordWallSplat(
+        this.matchElapsed,
+        obs.id,
+        face,
+        worldX,
+        worldY,
+        worldZ,
+        radius,
+        team,
+        inkStyle,
+      );
+    }
+    return claimed;
+  }
+
+  private paintNearbyWalls(
+    worldX: number,
+    worldY: number,
+    worldZ: number,
+    radius: number,
+    team: TeamId,
+    inkStyle: InkStyleId = 'classic',
+  ): void {
+    const reach = radius + 0.35;
+    for (const obs of this.currentStage.obstacles) {
+      if (!isObstacleWallPaintable(obs)) continue;
+      const baseY = obs.baseY ?? 0;
+      if (worldY + radius < baseY || worldY - radius > obs.height) continue;
+
+      const minX = obs.x - obs.width * 0.5;
+      const maxX = obs.x + obs.width * 0.5;
+      const minZ = obs.z - obs.depth * 0.5;
+      const maxZ = obs.z + obs.depth * 0.5;
+
+      const clampedX = Math.max(minX, Math.min(maxX, worldX));
+      const clampedZ = Math.max(minZ, Math.min(maxZ, worldZ));
+      const clampedY = Math.max(baseY, Math.min(obs.height, worldY));
+
+      const faces: Array<[WallFaceId, number, number, number]> = [
+        ['pz', Math.abs(worldZ - maxZ), clampedX, maxZ],
+        ['nz', Math.abs(worldZ - minZ), clampedX, minZ],
+        ['px', Math.abs(worldX - maxX), maxX, clampedZ],
+        ['nx', Math.abs(worldX - minX), minX, clampedZ],
+      ];
+      for (const [face, dist, hx, hz] of faces) {
+        if (dist <= reach && Math.hypot(hx - worldX, hz - worldZ) <= reach) {
+          this.applyWallSplat(obs, face, hx, clampedY, hz, Math.max(1.1, radius * 0.55), team, inkStyle);
+        }
+      }
+    }
+  }
+
+  private flushDirtyWallInkTextures(): void {
+    for (const surf of this.wallInkSurfaces.values()) {
+      if (surf.dirty) {
+        surf.texture.needsUpdate = true;
+        surf.dirty = false;
+      }
+    }
+    this.wallInkDirty = false;
+  }
+
+  private clearWallInk(): void {
+    this.wallInk.clear();
+    for (const surf of this.wallInkSurfaces.values()) {
+      surf.ctx.clearRect(0, 0, surf.canvas.width, surf.canvas.height);
+      surf.texture.needsUpdate = true;
+      surf.dirty = false;
+    }
+    this.wallInkDirty = false;
+  }
+
+  private rebuildWallInkMaterials(simpleRendering: boolean): void {
+    for (const surf of this.wallInkSurfaces.values()) {
+      surf.material.dispose();
+      surf.material = simpleRendering
+        ? new THREE.MeshBasicMaterial({
+            map: surf.texture,
+            transparent: true,
+            depthWrite: false,
+            polygonOffset: true,
+            polygonOffsetFactor: -2,
+            polygonOffsetUnits: -2,
+          })
+        : new THREE.MeshStandardMaterial({
+            map: surf.texture,
+            transparent: true,
+            roughness: 0.28,
+            metalness: 0.02,
+            envMapIntensity: 0.35,
+            depthWrite: false,
+            polygonOffset: true,
+            polygonOffsetFactor: -2,
+            polygonOffsetUnits: -2,
+          });
+      surf.mesh.material = surf.material;
+    }
+  }
+
+  private disposeWallInkMeshes(): void {
+    for (const surf of this.wallInkSurfaces.values()) {
+      if (this.wallInkGroup) {
+        this.wallInkGroup.remove(surf.mesh);
+      }
+      surf.mesh.geometry.dispose();
+      surf.material.dispose();
+      surf.texture.dispose();
+    }
+    this.wallInkSurfaces.clear();
+    this.wallInkDirty = false;
   }
 
   private redrawTurfCanvasFromGrid(): void {
@@ -3435,6 +3780,9 @@ export class SceneController {
         vz: p.vz,
         grounded: isGrounded,
         submerging: p.submerging,
+        wallSubmerged: p.wallSubmerged,
+        wallNormalX: p.wallNormalX,
+        wallNormalZ: p.wallNormalZ,
         onOwnInk,
         shooting: p.shooting,
         hitFlash: p.hitFlashTimer > 0,
@@ -3969,15 +4317,36 @@ export class SceneController {
     if (needsReset) {
       this.turf.reset(this.currentStage);
       this.turf.applySnapshot(data.initialCells, data.initialUpperCells);
+      this.clearWallInk();
+      this.redrawTurfCanvasFromGrid();
+
       for (let i = 0; i < data.splats.length; i++) {
         const s = data.splats[i];
         if (s.t > targetTime) break;
         const useUpper =
           this.turf.isUpperLayerHeight(s.y) &&
-          this.turf.hasUpperPaintableAt(s.x, s.z);
+          this.turf.hasUpperPaintableAt(s.x, s.z) &&
+          Boolean(this.campus.upperTurfCanvas);
         this.turf.paintCircle(s.x, s.z, s.radius, s.team, useUpper ? 1 : 0);
+        this.drawSplatOnTurfCanvas(s.x, s.z, s.radius, s.team, useUpper, s.inkStyle ?? 'classic');
       }
-      this.redrawTurfCanvasFromGrid();
+      this.campus.turfTexture.needsUpdate = true;
+      this.turfDirty = false;
+      if (this.campus.upperTurfTexture) {
+        this.campus.upperTurfTexture.needsUpdate = true;
+        this.upperTurfDirty = false;
+      }
+
+      const wallSplats = data.wallSplats ?? [];
+      for (let i = 0; i < wallSplats.length; i++) {
+        const ws = wallSplats[i];
+        if (ws.t > targetTime) break;
+        const obs = this.wallInk.getObstacle(ws.obstacleId);
+        if (obs) {
+          this.applyWallSplat(obs, ws.face, ws.x, ws.y, ws.z, ws.radius, ws.team, ws.inkStyle ?? 'classic', false);
+        }
+      }
+      this.flushDirtyWallInkTextures();
 
       for (const p of this.projectiles) p.active = false;
       for (const b of this.bombs) b.active = false;
@@ -3987,6 +4356,7 @@ export class SceneController {
       this.stepParticles(0);
 
       this.replaySplatCursor = findEventCursorAtTime(data.splats, targetTime);
+      this.replayWallSplatCursor = findEventCursorAtTime(wallSplats, targetTime);
       this.replayShotCursor = findEventCursorAtTime(data.shots, targetTime);
       this.replayBombCursor = findEventCursorAtTime(data.bombs, targetTime);
       this.replayBurstCursor = findEventCursorAtTime(data.bursts, targetTime);
@@ -4000,6 +4370,17 @@ export class SceneController {
       ) {
         const s = data.splats[this.replaySplatCursor++];
         this.applySplat(s.x, s.z, s.radius, s.team, s.y, s.inkStyle);
+      }
+      const wallSplats = data.wallSplats ?? [];
+      while (
+        this.replayWallSplatCursor < wallSplats.length &&
+        wallSplats[this.replayWallSplatCursor].t <= targetTime
+      ) {
+        const ws = wallSplats[this.replayWallSplatCursor++];
+        const obs = this.wallInk.getObstacle(ws.obstacleId);
+        if (obs) {
+          this.applyWallSplat(obs, ws.face, ws.x, ws.y, ws.z, ws.radius, ws.team, ws.inkStyle ?? 'classic', false);
+        }
       }
       while (
         this.replayShotCursor < data.shots.length &&
@@ -4055,7 +4436,10 @@ export class SceneController {
       this.replayTime = targetTime;
 
       const nowMs = performance.now();
-      if ((this.turfDirty || this.upperTurfDirty) && (this.exportingReplay || nowMs - this.lastTurfUploadMs >= 45)) {
+      if (
+        (this.turfDirty || this.upperTurfDirty || this.wallInkDirty) &&
+        (this.exportingReplay || nowMs - this.lastTurfUploadMs >= 45)
+      ) {
         this.lastTurfUploadMs = nowMs;
         if (this.turfDirty) {
           this.campus.turfTexture.needsUpdate = true;
@@ -4064,6 +4448,9 @@ export class SceneController {
         if (this.upperTurfDirty && this.campus.upperTurfTexture) {
           this.campus.upperTurfTexture.needsUpdate = true;
           this.upperTurfDirty = false;
+        }
+        if (this.wallInkDirty) {
+          this.flushDirtyWallInkTextures();
         }
       }
     }
@@ -4100,6 +4487,9 @@ export class SceneController {
       p.hp = fp.hp;
       p.ink = fp.ink;
       p.submerging = fp.submerging;
+      p.wallSubmerged = fp.wallSubmerged;
+      p.wallNormalX = fp.wallNormalX;
+      p.wallNormalZ = fp.wallNormalZ;
       p.shooting = fp.shooting;
       p.alive = fp.alive;
       p.specialActiveTimer = fp.specialActive ? 0.5 : 0;
@@ -4212,6 +4602,9 @@ export class SceneController {
       this.campus.upperTurfTexture.needsUpdate = true;
       this.upperTurfDirty = false;
     }
+    if (this.wallInkDirty) {
+      this.flushDirtyWallInkTextures();
+    }
     this.renderer.render(this.scene, this.camera);
     return {
       canvas: this.renderer.domElement,
@@ -4276,11 +4669,13 @@ export class SceneController {
       localSpecialWeapon: local?.specialWeapon ?? this.network.localSpecialWeapon,
       localGear: local?.gear ?? this.network.localGear,
       localSubmerging: local?.submerging ?? false,
+      localWallSubmerged: local?.wallSubmerged ?? false,
       localOnOwnInk: local ? floorTeam === local.team : false,
       localOnEnemyInk: local ? floorTeam !== null && floorTeam !== local.team : false,
       localAlive: local?.alive ?? true,
       localRespawnTimer: local?.respawnTimer ?? 0,
       localTeam: local?.team ?? 'orange',
+      inkLossAlertSeq: this.inkLossAlertSeq,
       teamPalette: getActiveTeamPalette(),
       localSplats: local?.splats ?? 0,
       localPaintedCells: local?.paintedCells ?? 0,
@@ -4324,6 +4719,11 @@ export class SceneController {
 
     this.clearShowcase();
     for (const rig of this.rigs.values()) rig.dispose();
+    this.disposeWallInkMeshes();
+    if (this.wallInkGroup) {
+      this.scene.remove(this.wallInkGroup);
+      this.wallInkGroup = null;
+    }
     this.campus.dispose();
     this.envMap?.dispose();
     this.shadowTexture.dispose();
